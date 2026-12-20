@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.telephony.PhoneStateListener
+import android.telephony.ServiceState
 import android.telephony.SignalStrength
 import android.telephony.SubscriptionManager
 import android.telephony.SubscriptionManager.OnSubscriptionsChangedListener
@@ -28,9 +29,19 @@ class ConnectivityListener(context: Context) {
 
     val context : Context = context.applicationContext
 
-    data class SubscriptionState(var signalStrength: Int = 0, var networkType: String = "Unknown") {
+    data class SubscriptionState(
+        var signalStrength: Int = 0,
+        var networkType: String = "Unknown",
+        var isOff: Boolean = false,
+        var name: String? = null,
+        var slot: Int = -1
+    ) {
         @RequiresApi(Build.VERSION_CODES.P)
-        constructor(tm: TelephonyManager) : this(ASUUtils.signalStrengthToLevel(tm.signalStrength), ASUUtils.networkTypeToString(tm.dataNetworkType))
+        constructor(tm: TelephonyManager) : this(
+            ASUUtils.signalStrengthToLevel(tm.signalStrength),
+            ASUUtils.networkTypeToString(tm.dataNetworkType),
+            tm.serviceState?.state == ServiceState.STATE_POWER_OFF
+        )
     }
 
     interface StateCallback {
@@ -54,6 +65,22 @@ class ConnectivityListener(context: Context) {
     private val externalListeners = HashSet<StateCallback>()
 
     private val activeIDs = HashSet<Int>()
+
+    private fun updateSubscriptionInfo(subID: Int) {
+        val info = try {
+            context.getSystemService<SubscriptionManager>()?.activeSubscriptionInfoList?.firstOrNull { it.subscriptionId == subID }
+        } catch (_: Exception) {
+            null
+        } ?: return
+        states[subID]?.let {
+            it.name = (info.displayName ?: info.carrierName)?.toString()
+            it.slot = if (info.simSlotIndex != SubscriptionManager.INVALID_SIM_SLOT_INDEX) {
+                info.simSlotIndex + 1 // Android reports it 0-indexed
+            }  else {
+                -1
+            }
+        }
+    }
 
     private fun statesChanged() {
         val listenersCopy = synchronized(externalListeners) {
@@ -97,9 +124,10 @@ class ConnectivityListener(context: Context) {
                     } else {
                         states[subID] = SubscriptionState()
                     }
+                    updateSubscriptionInfo(subID)
                     val listener = createListenerForSubscription(subID)
                     connectivityListeners[subID] = listener
-                    subTm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS or PhoneStateListener.LISTEN_DATA_CONNECTION_STATE)
+                    subTm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS or PhoneStateListener.LISTEN_DATA_CONNECTION_STATE or PhoneStateListener.LISTEN_SERVICE_STATE)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         statesChanged()
                     }
@@ -184,9 +212,31 @@ class ConnectivityListener(context: Context) {
                 }
             }
 
+            override fun onServiceStateChanged(serviceState: ServiceState?) {
+                val state = states[subID]
+                if (state != null && serviceState != null) {
+                    val off = serviceState.state == ServiceState.STATE_POWER_OFF || serviceState.state == ServiceState.STATE_OUT_OF_SERVICE
+                    if (off != state.isOff) {
+                        state.isOff = off
+                        statesChanged()
+                    }
+                }
+            }
+
             override fun onDataConnectionStateChanged(ignore: Int, networkType: Int) {
                 val state = states[subID]
                 if (state != null) {
+                    val networkType = if (networkType == TelephonyManager.NETWORK_TYPE_UNKNOWN && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        try {
+                            // Fallback to voice if data is not available
+                            context.getSystemService<TelephonyManager>()?.createForSubscriptionId(subID)?.voiceNetworkType
+                        } catch (_: SecurityException) {
+                            null
+                        } ?: TelephonyManager.NETWORK_TYPE_UNKNOWN
+                    } else {
+                        networkType
+                    }
+
                     val newNetworkType = ASUUtils.networkTypeToString(networkType)
                     if (newNetworkType != state.networkType) {
                         state.networkType = newNetworkType

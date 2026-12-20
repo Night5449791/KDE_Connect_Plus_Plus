@@ -111,7 +111,7 @@ class RunCommandPlugin : Plugin() {
                         val command = json.decodeFromJsonElement<RemoteCommand>(value)
                         newCommandList.add(CommandInfo(key, command.name, command.command))
                     } catch (e: SerializationException) {
-                        Log.e("RunCommand", "Error parsing JSON", e)
+                        Log.e(TAG, "Error parsing JSON", e)
                     }
                 }
 
@@ -124,13 +124,12 @@ class RunCommandPlugin : Plugin() {
                         putString(KEY_COMMANDS_PREFERENCE + device.deviceId, commandsJson)
                     }
                 }
-
-                forceRefreshWidgets(context)
-
             } catch (e: SerializationException) {
-                Log.e("RunCommand", "Error parsing JSON", e)
+                Log.e(TAG, "Error parsing JSON", e)
                 commandList = emptyList()
             }
+
+            forceRefreshWidgets(context)
 
             for (aCallback in callbacks) {
                 aCallback.update()
@@ -145,7 +144,7 @@ class RunCommandPlugin : Plugin() {
             val id = np.getInt("id")
             val command = np.getString("command")
 
-            Log.i("RunCommandPlugin", "commandStarted $id")
+            Log.i(TAG, "commandStarted $id")
 
             runningProcesses.add(id)
             commandRunning.value = true
@@ -159,11 +158,11 @@ class RunCommandPlugin : Plugin() {
             val stdErr = np.getStringList("stderr") ?: emptyList()
             val id = np.getInt("id")
             for (line in stdOut) {
-                Log.d("STDOUT", "Line:$line")
+                Log.d(TAG, "out: $line")
                 output.add(RunCommandOutput(RunCommandStatus.STDOUT, line, id))
             }
             for (line in stdErr) {
-                Log.d("STDERR", "Line:$line")
+                Log.d(TAG, "err: $line")
                 output.add(RunCommandOutput(RunCommandStatus.STDERR, line, id))
             }
 
@@ -172,7 +171,7 @@ class RunCommandPlugin : Plugin() {
             val id = np.getInt("id")
             val success = np.getBoolean("success", true)
 
-            Log.i("RunCommandPlugin", "commandFinished $id")
+            Log.i(TAG, "commandFinished $id")
             runningProcesses.remove(id)
             commandRunning.value = runningProcesses.isNotEmpty()
 
@@ -197,7 +196,7 @@ class RunCommandPlugin : Plugin() {
 
     fun runCommand(cmdKey: String?) {
         if (cmdKey == null) return
-        Log.d("RunCommand", "Sending $cmdKey")
+        Log.d(TAG, "Sending $cmdKey")
         val np = NetworkPacket(PACKET_TYPE_RUNCOMMAND_REQUEST)
         np["key"] = cmdKey
         device.sendPacket(np)
@@ -224,6 +223,7 @@ class RunCommandPlugin : Plugin() {
     }
 
     companion object {
+        private const val TAG = "RunCommand"
         const val PACKET_TYPE_RUNCOMMAND = "kdeconnect.runcommand"
         const val PACKET_TYPE_RUNCOMMAND_OUTPUT = "kdeconnect.runcommand.output"
         private const val PACKET_TYPE_RUNCOMMAND_REQUEST = "kdeconnect.runcommand.request"

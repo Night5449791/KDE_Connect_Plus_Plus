@@ -74,6 +74,7 @@ fun RunCommandScreen(
     commandList: SnapshotStateList<CommandInfo>,
     onBackPressedDispatcher: OnBackPressedDispatcher,
     onCopyUrlToClipboard: (CommandInfo) -> Unit,
+    onAddToHomeScreen: ((CommandInfo) -> Unit)?,
     onUpdate: () -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
@@ -221,6 +222,12 @@ fun RunCommandScreen(
                                         menuExpanded = false
                                         onCopyUrlToClipboard(command)
                                     }
+                                    if (onAddToHomeScreen != null) {
+                                        KdeDropdownMenuItem(stringResource(R.string.add_to_home_screen)) {
+                                            menuExpanded = false
+                                            onAddToHomeScreen(command)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -238,7 +245,7 @@ fun RunCommandScreen(
                     if (!plugin.canAddCommand()) {
                         text += "\n" + stringResource(R.string.addcommand_explanation2)
                     }
-                    Text(text)
+                    Text(text, textAlign = TextAlign.Center)
                 }
             }
 

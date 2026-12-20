@@ -4,7 +4,8 @@ Personal build of the official KDE Connect Android app with a Shizuku-based clip
 clipboard sync keeps working in the background on ROMs that block background clipboard access
 (ColorOS and similar).
 
-Upstream source is the official 1.37.3 tag. Not a fork of any "plus" project, no GitLab.
+Upstream source is the official KDE Connect Android repository, updated to upstream master at
+38550ecd (version 1.37.7). Not a fork of any "plus" project, no GitLab.
 
 ## Differences from upstream
 
