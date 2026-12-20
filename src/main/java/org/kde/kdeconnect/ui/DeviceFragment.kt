@@ -21,6 +21,7 @@ import androidx.annotation.StringRes
 import androidx.annotation.UiThread
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.stringResource
 import androidx.core.content.getSystemService
 import androidx.core.view.MenuProvider
 import androidx.fragment.app.viewModels
@@ -109,10 +110,12 @@ class DeviceFragment : BaseFragment<ActivityDeviceBinding>() {
                     true
                 }
             }
-            val intent = PluginSettingsActivity.createIntent(requireActivity(), deviceId)
-            menu.add(R.string.device_menu_plugins).setOnMenuItemClickListener {
-                startActivity(intent)
-                true
+            if (device.isPaired || device.isReachable) {
+                val intent = PluginSettingsActivity.createIntent(requireActivity(), deviceId)
+                menu.add(R.string.device_menu_plugins).setOnMenuItemClickListener {
+                    startActivity(intent)
+                    true
+                }
             }
             if (device.isReachable) {
                 val builder = MaterialAlertDialogBuilder(requireContext())
@@ -224,6 +227,12 @@ class DeviceFragment : BaseFragment<ActivityDeviceBinding>() {
         //Once in-app, there is no point in keep displaying the notification if any
         device.hidePairingNotification()
 
+        if (device.isPaired && device.isReachable) {
+            displayBatteryInfoIfPossible()
+        } else {
+            setActionBarSubtitle(null)
+        }
+
         binding.deviceView.apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
@@ -262,16 +271,22 @@ class DeviceFragment : BaseFragment<ActivityDeviceBinding>() {
                                         )
                                     }
                                 )
-                                displayBatteryInfoIfPossible()
                             } else {
                                 DeviceErrorScreen(
+                                    message = stringResource(id = R.string.unreachable_description),
                                     isRefreshing = isRefreshing,
                                     onRefresh = { refreshDevicesAction() }
                                 )
                             }
                         }
 
-                        else -> {
+                        else -> if (!device.isReachable) {
+                            DeviceErrorScreen(
+                                message = stringResource(id = R.string.unreachable_unpaired_description),
+                                isRefreshing = isRefreshing,
+                                onRefresh = { refreshDevicesAction() }
+                            )
+                        } else {
                             DevicePairingScreen(
                                 pairStatus = device.pairStatus,
                                 verificationKey = device.verificationKey ?: "",

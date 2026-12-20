@@ -23,7 +23,6 @@ import org.kde.kdeconnect.plugins.notifications.NotificationReceiver
 import org.kde.kdeconnect.ui.StartActivityAlertDialogFragment
 import org.kde.kdeconnect_tp.R
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.collections.MutableList
 
 @LoadablePlugin
 class MprisReceiverPlugin : Plugin() {
@@ -196,6 +195,7 @@ class MprisReceiverPlugin : Plugin() {
         np["canFastForward"] = player.canFastForward()
         np["canRewind"] = player.canRewind()
         np["canSeek"] = player.canSeek()
+        np["rate"] = player.playbackRate()
         np["volume"] = player.volume
         np["albumArtUrl"] = player.art?.url ?: ""
         device.sendPacket(np)
