@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -67,7 +68,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.getSystemService
 import androidx.media.VolumeProviderCompat
 import kotlinx.coroutines.delay
-import org.kde.kdeconnect.Device
 import org.kde.kdeconnect.KdeConnect
 import org.kde.kdeconnect.ui.compose.KdeButton
 import org.kde.kdeconnect.ui.compose.KdeDropdownMenuItem
@@ -119,7 +119,11 @@ class PresenterActivity : AppCompatActivity(), SensorEventListener, OnSharedPref
         prefs.registerOnSharedPreferenceChangeListener(this)
         applyPrefs()
 
-        setContent { PresenterScreen(plugin.device.name, plugin.device) }
+        setContent {
+            val deviceName by plugin.device.nameFlow.collectAsStateWithLifecycle()
+            val isReachable by plugin.device.isReachableFlow.collectAsStateWithLifecycle()
+            PresenterScreen(deviceName, isReachable)
+        }
         createMediaSession()
     }
 
@@ -192,11 +196,11 @@ class PresenterActivity : AppCompatActivity(), SensorEventListener, OnSharedPref
     @Preview
     @Composable
     private fun PresenterScreenPreview() {
-        PresenterScreen("TestDevice")
+        PresenterScreen("TestDevice", isReachable = true)
     }
 
     @Composable
-    private fun PresenterScreen(deviceName: String, device: Device? = null) {
+    private fun PresenterScreen(deviceName: String, isReachable: Boolean) {
 
         val sensorManager = LocalContext.current.getSystemService<SensorManager>()
         val haptics = LocalHapticFeedback.current
@@ -281,7 +285,7 @@ class PresenterActivity : AppCompatActivity(), SensorEventListener, OnSharedPref
                     )
                 }
 
-                device?.let { device -> DeviceDisconnectedOverlay(device, Modifier.padding(it)) }
+                DeviceDisconnectedOverlay(isReachable, Modifier.padding(it))
             }
         }
     }
