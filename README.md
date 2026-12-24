@@ -5,7 +5,7 @@ clipboard sync keeps working in the background on ROMs that block background cli
 (ColorOS and similar).
 
 Upstream source is the official KDE Connect Android repository, updated to upstream master at
-38550ecd (version 1.37.7). Not a fork of any "plus" project, no GitLab.
+3fa08005 (version 1.37.8). Not a fork of any "plus" project, no GitLab.
 
 ## Differences from upstream
 
