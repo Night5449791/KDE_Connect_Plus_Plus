@@ -22,6 +22,7 @@ import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 
 class ClipboardListener {
     enum class ClipboardContentType {
@@ -33,14 +34,16 @@ class ClipboardListener {
         fun clipboardChanged(content: String, contentType: ClipboardContentType)
     }
 
-    private val observers: HashSet<ClipboardObserver> = HashSet()
+    // Observers can be added/removed on the main thread while the Shizuku binder thread
+    // iterates them; a HashSet throws ConcurrentModificationException in that case.
+    private val observers = CopyOnWriteArraySet<ClipboardObserver>()
 
     private val context: Context
-    var currentContent: String? = null
+    @Volatile var currentContent: String? = null
         private set
-    var currentContentType: ClipboardContentType = ClipboardContentType.Text
+    @Volatile var currentContentType: ClipboardContentType = ClipboardContentType.Text
         private set
-    var updateTimestamp: Long = 0
+    @Volatile var updateTimestamp: Long = 0
         private set
 
     private lateinit var cm: ClipboardManager

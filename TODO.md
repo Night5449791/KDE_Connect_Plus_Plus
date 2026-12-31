@@ -55,6 +55,33 @@
 - **mDNS**：发现首个目标即释放 MulticastLock，超时 30s→15s，网段变化/未连接设备才重开 discover，刷新去抖 5s；单测同步更新。
 - CI 编译/单测通过（run 44775558669）；**均为静态改动，未真机验证功耗**。需注意：事件驱动注册在 vivo OriginOS 上可能失败并回退轮询；看门狗 pidof 依赖 comm 截断兼容；UserService 改版本后旧 daemon 进程需重启才会加载新 dex。
 
+## Shizuku 修复（2026-11-29，仅 CI 静态验证）
+
+针对「剪贴板异步不工作 + 被杀后不自动启动」：
+
+- **自动启动回归根因**：`ShellWatchdog` 用 `pidof` 判活，但 Linux `comm` 截断到 15 字节，
+  `:clipboard` / `:files` 两个 daemon UserService 与主进程共享 `org.kde.kdeconn`。
+  force-stop 后主进程已死但 daemon 还在，`pidof` 命中导致 `revive` 与 `dumpsys` 兜底一起被短路。
+  现改为 `pidof` 只做候选筛选，再逐个读 `/proc/<pid>/cmdline` 精确匹配主进程包名；
+  `dumpsys` 兜底只在确认主进程消失时执行，且不再降频（恢复 60s 复活延迟）。
+  PID 文件存活检查增加 marker 校验防 PID 复用；`am start-foreground-service` 补
+  `--type connectedDevice`。
+- **剪贴板异步**：
+  - `IClipboardWatcher.onClipboardChanged` 改 `oneway`，避免被冻结的 app 阻塞 shell 看门线程；
+    UserService `.version(2)` → `4` 让 daemon 重新加载 dex。
+  - Service 端不再因一次回调异常就永久移除 watcher；只有 binder 真死才清理。
+  - Bridge 修复 `bindInFlight` 无超时/失败回收的问题：增加 bind latch、失败 cooldown、
+    `onBindingDied` / `onNullBinding` / binder death 重绑，并每 30s 幂等重注册 watcher。
+  - `onServiceConnected` 先注册 watcher，重量级 relaunch 与首次剪贴板推送移到后台线程，
+    避免主线程被 10s 级 shell 命令阻塞导致注册窗口丢失。
+  - `ClipboardListener` 的 observers 改 `CopyOnWriteArraySet`，状态字段加 `@Volatile`。
+  - `ShellClipboardAccess` 反射失败不再一次性锁死，5s 后重试。
+  - 事件注册先置 `eventDriven` 再注册；轮询退避上限从 10s 降回 5s。
+- 新增 `ShellWatchdogTest`（3 项）校验生成脚本仍做精确主进程匹配、完整组件名与 FGS 类型。
+- 验证：待 GitHub Actions 运行 `./gradlew testDebugUnitTest assembleDebug`（含 3 项新测试），
+  **未做真机验证**；上述根因基于静态分析，vivo OriginOS 上 `/proc/<pid>/cmdline` 可读性、
+  `oneway` 行为、UserService 被单独杀掉后的重绑频率仍需 logcat/真机确认。
+
 ## 待办
 
 - [x] 创建 GitHub 仓库并推送：`Night5449791/KDE_Connect_Plus_Plus`（`master` 已同步）

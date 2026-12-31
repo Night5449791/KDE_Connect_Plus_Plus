@@ -1,8 +1,15 @@
 package org.kde.kdeconnect.plus
 
+import android.os.DeadObjectException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.lang.reflect.InvocationTargetException
 
+@RunWith(RobolectricTestRunner::class)
 class ShellClipboardAccessTest {
 
     @Test
@@ -67,5 +74,19 @@ class ShellClipboardAccessTest {
     @Test
     fun referenceTypesStayNull() {
         assertEquals(null, ShellClipboardAccess.primitiveDefault(String::class.java))
+    }
+
+    @Test
+    fun deadBinderFailureDetectedInCauseChain() {
+        val dead = DeadObjectException("binder dead")
+        assertTrue(ShellClipboardAccess.isDeadBinderFailure(dead))
+        assertTrue(ShellClipboardAccess.isDeadBinderFailure(InvocationTargetException(dead)))
+        assertTrue(
+            ShellClipboardAccess.isDeadBinderFailure(
+                RuntimeException("wrapper", InvocationTargetException(dead)),
+            ),
+        )
+        assertFalse(ShellClipboardAccess.isDeadBinderFailure(IllegalStateException("other")))
+        assertFalse(ShellClipboardAccess.isDeadBinderFailure(null))
     }
 }

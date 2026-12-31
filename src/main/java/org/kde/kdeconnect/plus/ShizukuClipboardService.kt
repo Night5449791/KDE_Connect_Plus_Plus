@@ -61,6 +61,7 @@ internal class LastSeenText {
 class ShizukuClipboardService : IClipboardService.Stub() {
 
     private val watchers = LinkedHashSet<IClipboardWatcher>()
+    private val deathRecipients = HashMap<IClipboardWatcher, IBinder.DeathRecipient>()
     private var handlerThread: HandlerThread? = null
     private var handler: Handler? = null
     private var backend: ClipboardBackend? = null
@@ -92,21 +93,57 @@ class ShizukuClipboardService : IClipboardService.Stub() {
     }
 
     override fun registerWatcher(watcher: IClipboardWatcher) {
+        val binder = runCatching { watcher.asBinder() }.getOrNull()
+        var added = false
         val count = synchronized(watchers) {
-            watchers.add(watcher)
+            if (watchers.add(watcher)) {
+                added = true
+                val recipient = IBinder.DeathRecipient { onWatcherBinderDied(watcher) }
+                val linked = binder != null &&
+                    runCatching { binder.linkToDeath(recipient, 0) }.isSuccess
+                if (linked) {
+                    deathRecipients[watcher] = recipient
+                } else {
+                    // Binder already dead: never keep a watcher that cannot receive anything.
+                    watchers.remove(watcher)
+                    Log.w(TAG, "clipboard watcher binder already dead; not registering")
+                }
+            }
             watchers.size
         }
-        Log.i(TAG, "clipboard watcher registered (count=$count)")
+        if (count == 0) return
+        if (added) {
+            Log.i(TAG, "clipboard watcher registered (count=$count)")
+        }
         startWatching()
     }
 
     override fun unregisterWatcher(watcher: IClipboardWatcher) {
         val empty = synchronized(watchers) {
-            watchers.remove(watcher)
+            removeWatcherLocked(watcher)
             watchers.isEmpty()
         }
         Log.i(TAG, "clipboard watcher unregistered (empty=$empty)")
         // Last watcher gone: no reason to keep a binder/process alive for nobody.
+        if (empty) stopWatching()
+    }
+
+    /** Removes a watcher and its binder-death link. Caller must hold the [watchers] lock. */
+    private fun removeWatcherLocked(watcher: IClipboardWatcher) {
+        watchers.remove(watcher)
+        deathRecipients.remove(watcher)?.let { recipient ->
+            runCatching { watcher.asBinder().unlinkToDeath(recipient, 0) }
+        }
+    }
+
+    /** Fires on a binder thread when the app process dies; stop polling for stale watchers. */
+    private fun onWatcherBinderDied(watcher: IClipboardWatcher) {
+        val empty = synchronized(watchers) {
+            watchers.remove(watcher)
+            deathRecipients.remove(watcher)
+            watchers.isEmpty()
+        }
+        Log.i(TAG, "clipboard watcher binder died (empty=$empty)")
         if (empty) stopWatching()
     }
 
@@ -177,13 +214,16 @@ class ShizukuClipboardService : IClipboardService.Stub() {
         val listener = ShellClipboardAccess.createPrimaryClipChangedListener {
             onSystemClipboardChanged()
         } ?: return false
+        // Set the flag before registering so events delivered during the synchronous
+        // registration call are not discarded by onSystemClipboardChanged().
+        eventDriven = true
         val ok = runCatching { ShellClipboardAccess.registerPrimaryClipChangedListener(listener) }
             .onFailure { Log.w(TAG, "system listener registration threw", it) }
             .getOrDefault(false)
         if (ok) {
             systemListener = listener
-            eventDriven = true
         } else {
+            eventDriven = false
             runCatching { ShellClipboardAccess.unregisterPrimaryClipChangedListener(listener) }
         }
         return ok
@@ -214,9 +254,30 @@ class ShizukuClipboardService : IClipboardService.Stub() {
 
     private fun notifyWatchers(text: String) {
         val snapshot = synchronized(watchers) { watchers.toList() }
+        var dropped = false
         for (watcher in snapshot) {
-            val alive = runCatching { watcher.onClipboardChanged(text) }.isSuccess
-            if (!alive) synchronized(watchers) { watchers.remove(watcher) }
+            val delivered = runCatching { watcher.onClipboardChanged(text) }.isSuccess
+            if (!delivered) {
+                // A transient listener exception (or a frozen app) is NOT a dead watcher.
+                // Removing it here made every later clipboard change silently disappear,
+                // because the app side only registers once. Only a genuinely dead binder
+                // may be dropped; the app re-registers periodically as a second safety net.
+                val binderAlive = runCatching { watcher.asBinder().isBinderAlive }.getOrDefault(false)
+                if (!binderAlive) {
+                    val empty = synchronized(watchers) {
+                        removeWatcherLocked(watcher)
+                        watchers.isEmpty()
+                    }
+                    dropped = true
+                    Log.w(TAG, "dropping dead clipboard watcher (empty=$empty)")
+                } else {
+                    Log.w(TAG, "clipboard watcher callback failed once; keeping registration")
+                }
+            }
+        }
+        if (dropped && synchronized(watchers) { watchers.isEmpty() }) {
+            Log.i(TAG, "no clipboard watchers left, stopping watch loop")
+            stopWatching()
         }
     }
 
@@ -254,7 +315,7 @@ class ShizukuClipboardService : IClipboardService.Stub() {
         quiet < QUIET_TICKS_TO_2S -> base
         quiet < QUIET_TICKS_TO_5S -> 2_000L
         quiet < QUIET_TICKS_TO_10S -> 5_000L
-        else -> 10_000L
+        else -> 5_000L // never settle at 10s: a quiet phone then looks like "clipboard sync is broken"
     }
 
     private fun context(): Context? {

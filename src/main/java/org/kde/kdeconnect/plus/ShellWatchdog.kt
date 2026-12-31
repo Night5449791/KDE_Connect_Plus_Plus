@@ -15,9 +15,11 @@ import org.kde.kdeconnect_tp.BuildConfig
  * background-FGS restriction).
  *
  * Power: the old loop ran `dumpsys activity services` every 20s (4320x/day); each call forces
- * system_server to dump/format all services (50-300ms CPU). The loop now uses a near-free `pidof`
- * as the primary liveness probe at [WATCHDOG_INTERVAL_SECONDS], with a low-frequency `dumpsys`
- * fallback only as a safety net. All revive commands are merged into a single shell invocation.
+ * system_server to dump/format all services (50-300ms CPU). The loop uses a near-free `pidof`
+ * as the first-stage probe, then matches `/proc/<pid>/cmdline` exactly so the daemon UserService
+ * processes (which share the same 15-byte truncated `comm`) cannot be mistaken for the main
+ * process. `dumpsys` is only used to confirm a suspected death. All revive commands are merged
+ * into a single shell invocation.
  */
 internal object ShellWatchdog {
 
@@ -36,10 +38,10 @@ internal object ShellWatchdog {
     private const val WATCHDOG_INTERVAL_SECONDS = 60L
 
     /**
-     * pidof 万一因 comm 截断/厂商定制一直落空时，才走重量级 `dumpsys activity services` 兜底，
-     * 而且不是每轮都走：每 [FALLBACK_DUMPSYS_EVERY] 轮一次 = 60s * 2 = 120s。
+     * 只有 main_alive() 判定主进程消失时才走 `dumpsys` 精确确认；这是异常路径，不需要再降频，
+     * 否则 force-stop 后最坏要等 120s 才复活，用户会觉得自动启动彻底失效。
      */
-    private const val FALLBACK_DUMPSYS_EVERY = 2
+    private const val FALLBACK_DUMPSYS_EVERY = 1
 
     /** Start (or re-attach to) the detached watchdog. Called from the UserService process. */
     fun start() {
@@ -50,15 +52,28 @@ internal object ShellWatchdog {
     private fun ensureRunning() {
         // PID 文件存活检查保持不变：低频，仅 UserService 创建/重连时调用。
         // 用 kill -0 <pid> 精确判活（pgrep -f 会匹配到执行检查的 shell 自身）。
-        val alive = exec("test -f $PID_FILE && kill -0 \$(cat $PID_FILE) 2>/dev/null && echo yes")
+        // 校验 marker，避免 PID 复用/残留文件让看门狗永远不再重建。
+        val alive = exec(
+            "test -f $PID_FILE && kill -0 \$(cat $PID_FILE) 2>/dev/null " +
+                "&& grep -aq '$MARKER' /proc/\$(cat $PID_FILE)/cmdline >/dev/null 2>&1 && echo yes"
+        )
         if (alive == "yes") {
             Log.i(TAG, "watchdog already running (pid file present)")
             return
         }
+        val result = exec(launchCommand())
+        Log.i(TAG, "started detached watchdog: result=$result")
+    }
+
+    /**
+     * Command used both by the UserService (shell) and by the app side through
+     * `Shizuku.newProcess`, so the watchdog can be started before any clipboard UserService
+     * exists (boot, Shizuku restart, permission just granted).
+     */
+    internal fun launchCommand(): String {
         val script = buildDetachedScript()
         // `nohup ... &` detaches the loop from this process and from the Shizuku UserService.
-        val result = exec("nohup sh -c '$script' >/dev/null 2>&1 &")
-        Log.i(TAG, "started detached watchdog: result=$result")
+        return "nohup sh -c '$script' >/dev/null 2>&1 &"
     }
 
     /**
@@ -68,15 +83,16 @@ internal object ShellWatchdog {
      *  - pidof 只读 /proc/<pid>/comm，几乎零开销，不触发 system_server 全量 dump；
      *  - dumpsys activity services 会让 system_server 遍历并格式化所有服务，单次 50-300ms CPU。
      * Android 的 comm 被内核截断到 15 字节：org.kde.kdeconnect_tp 在 comm 里表现为
-     * org.kde.kdeconn。因此先查完整包名，未命中再用前 15 字符补查一次，任一命中即视为 app 存活。
-     * BackgroundService 运行在主进程内，force-stop 会杀掉整个进程，所以"主进程在 == app 存活"
-     * 对本项目的主要场景（被杀后复活）是成立的；不额外用 `cmd activity` 查 service，省掉又一次
-     * 进程创建与解析开销。仅当 pidof 两段都落空且到达兜底周期时，才用 dumpsys 做一次精确确认。
+     * org.kde.kdeconn。剪贴板/文件 UserService（`:clipboard` / `:files`）也是 daemon 进程，
+     * 它们的 comm 与**主进程完全相同**。因此 pidof 只能当作候选筛选，必须再读
+     * `/proc/<pid>/cmdline` 精确匹配主进程包名；否则 force-stop 后 daemon 还在，pidof 命中
+     * 会让 revive 和 dumpsys 兜底一起被短路——这正是"自动启动不工作"的回归根因。
+     * BackgroundService 运行在主进程内，所以主进程消失即视为 app 被杀。
      *
      * 复活路径的 7 条命令放在一个 shell 函数里连续执行，整段脚本由一次 `sh -c` 承载，
      * 不再为每条命令各起一个 ProcessBuilder/sh 进程。
      */
-    private fun buildDetachedScript(): String = buildString {
+    internal fun buildDetachedScript(): String = buildString {
         append("echo \$\$ > $PID_FILE; ")
         append("PKG=$packageName; SVC=$serviceComponent; ")
         append("INTERVAL=$WATCHDOG_INTERVAL_SECONDS; FALLBACK_EVERY=$FALLBACK_DUMPSYS_EVERY; ")
@@ -89,14 +105,21 @@ internal object ShellWatchdog {
         append("cmd appops set \$PKG AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1; ")
         append("am set-standby-bucket \$PKG active >/dev/null 2>&1; ")
         append("dumpsys deviceidle whitelist +\$PKG >/dev/null 2>&1; ")
-        append("am start-foreground-service --user 0 -n \$SVC >/dev/null 2>&1; ")
+        append("am start-foreground-service --user 0 --type connectedDevice -n \$SVC >/dev/null 2>&1; ")
+        append("}; ")
+        // comm 截断后 :clipboard / :files 与主进程同名，按 cmdline[0] 精确识别主进程。
+        append("main_alive() { ")
+        append("for p in \$(pidof \${PKG:0:15} 2>/dev/null); do ")
+        append("[ -r /proc/\$p/cmdline ] || continue; ")
+        append("c=\$(tr '\\0' '\\n' < /proc/\$p/cmdline 2>/dev/null | head -n 1); ")
+        append("[ \"\$c\" = \"\$PKG\" ] && return 0; ")
+        append("done; ")
+        append("return 1; ")
         append("}; ")
         append("while true; do ")
         append("n=\$((n+1)); ")
-        append("alive=\$(pidof -s \$PKG 2>/dev/null); ")
-        append("[ -z \"\$alive\" ] && alive=\$(pidof -s \${PKG:0:15} 2>/dev/null); ")
-        append("if [ -z \"\$alive\" ] && [ \$((n % FALLBACK_EVERY)) -eq 0 ]; then ")
-        append("if ! dumpsys activity services \$PKG 2>/dev/null | grep -q org.kde.kdeconnect.BackgroundService; then revive; fi; ")
+        append("if ! main_alive && [ \$((n % FALLBACK_EVERY)) -eq 0 ]; then ")
+        append("if ! dumpsys activity services \$PKG 2>/dev/null | grep -q \"\$SVC\"; then revive; fi; ")
         append("fi; ")
         append("sleep \$INTERVAL; ")
         append("done # $MARKER")
@@ -128,7 +151,7 @@ internal object ShellWatchdog {
     private fun relaunchCommand(): String =
         "cmd package unstop --user 0 $packageName >/dev/null 2>&1; " +
             bypassCommands() +
-            "am start-foreground-service --user 0 -n $serviceComponent >/dev/null 2>&1; echo ok"
+            "am start-foreground-service --user 0 --type connectedDevice -n $serviceComponent >/dev/null 2>&1; echo ok"
 
     private fun exec(command: String): String? = runCatching {
         val process = ProcessBuilder("/system/bin/sh", "-c", command)

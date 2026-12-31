@@ -5,13 +5,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Binder
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Parcel
+import android.os.SystemClock
 import android.util.Log
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Clipboard access through the raw [IClipboard] binder, passing "com.android.shell" explicitly
@@ -39,13 +42,15 @@ internal object ShellClipboardAccess {
 
     /** AOSP `IOnPrimaryClipChangedListener.dispatchPrimaryClipChanged()` is transaction 1. */
     private const val TRANSACTION_DISPATCH_PRIMARY_CLIP_CHANGED = 1
+    private const val RETRY_MS = 5_000L
 
     @Volatile private var service: Any? = null
     @Volatile private var getMethod: Method? = null
     @Volatile private var setMethod: Method? = null
     @Volatile private var addListenerMethod: Method? = null
     @Volatile private var removeListenerMethod: Method? = null
-    private var attempted = false
+    /** Reflection can fail before system_server finishes booting; retry instead of giving up forever. */
+    private var nextAttemptAt = 0L
 
     /** Cached arg templates: one signature -> one immutable array, slots patched per call. */
     private class ArgTemplate(
@@ -55,12 +60,25 @@ internal object ShellClipboardAccess {
     )
 
     private val argTemplates = HashMap<Method, ArgTemplate>()
+    private val resolveFailing = AtomicBoolean(false)
+    private val readFailing = AtomicBoolean(false)
+    private val writeFailing = AtomicBoolean(false)
+    private val listenerFailing = AtomicBoolean(false)
+
+    /** Result of one reflection invocation; `invoked=false` means the binder is not ready. */
+    private class Invocation(
+        val invoked: Boolean,
+        val value: Any?,
+        val error: Throwable?,
+    )
 
     /** Resolve the clipboard binder once; safe to call from any thread. */
     @Synchronized
     private fun ensure(): Boolean {
-        if (attempted) return service != null
-        attempted = true
+        if (service != null) return true
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextAttemptAt) return false
+        nextAttemptAt = now + RETRY_MS
         return try {
             val binder = Class.forName("android.os.ServiceManager")
                 .getMethod("getService", String::class.java)
@@ -82,6 +100,7 @@ internal object ShellClipboardAccess {
                 } ?: methods.firstOrNull { it.name == name }
             addListenerMethod = listenerMethod("addPrimaryClipChangedListener")
             removeListenerMethod = listenerMethod("removePrimaryClipChangedListener")
+            resolveFailing.set(false)
             Log.i(
                 TAG,
                 "IClipboard ready get(${getMethod?.parameterTypes?.joinToString { it.name }}) " +
@@ -91,10 +110,96 @@ internal object ShellClipboardAccess {
             )
             true
         } catch (t: Throwable) {
-            Log.w(TAG, "IClipboard reflection unavailable, using public ClipboardManager", t)
+            if (resolveFailing.compareAndSet(false, true)) {
+                Log.w(TAG, "IClipboard reflection unavailable, using public ClipboardManager", t)
+            }
             service = null
+            getMethod = null
+            setMethod = null
+            addListenerMethod = null
+            removeListenerMethod = null
             false
         }
+    }
+
+    /** Drops the cached binder after a dead-object error so the next call re-resolves it. */
+    @Synchronized
+    private fun invalidate(backoff: Boolean = false) {
+        service = null
+        getMethod = null
+        setMethod = null
+        addListenerMethod = null
+        removeListenerMethod = null
+        argTemplates.clear()
+        nextAttemptAt = if (backoff) SystemClock.elapsedRealtime() + RETRY_MS else 0L
+    }
+
+    /** True when [t] or any of its causes is [DeadObjectException]. Exposed for tests. */
+    internal fun isDeadBinderFailure(t: Throwable?): Boolean {
+        var current = t
+        var depth = 0
+        while (current != null && depth < 16) {
+            if (current is DeadObjectException) return true
+            val cause = current.cause
+            if (cause === current) break
+            current = cause
+            depth++
+        }
+        return false
+    }
+
+    private fun invokeOnce(method: Method, clip: ClipData?, listener: IInterface?): Invocation {
+        val svc = service ?: return Invocation(
+            true,
+            null,
+            IllegalStateException("clipboard service not bound"),
+        )
+        return try {
+            Invocation(true, method.invoke(svc, *buildArgs(method, clip, listener)), null)
+        } catch (t: Throwable) {
+            Invocation(true, null, t)
+        }
+    }
+
+    /**
+     * Invokes [methodGetter]'s method on the cached binder. On a dead binder the cache is dropped,
+     * the binder is resolved again and the call retried once. If the rebind still points at a dead
+     * binder, resolution backs off for [RETRY_MS] so polling does not hammer a dead service.
+     */
+    private fun invokeWithDeadRetry(
+        methodGetter: () -> Method?,
+        clip: ClipData?,
+        listener: IInterface?,
+    ): Invocation {
+        if (!ensure()) return Invocation(false, null, null)
+        val method = methodGetter() ?: return Invocation(false, null, null)
+        val first = invokeOnce(method, clip, listener)
+        val failure = first.error
+        if (failure == null || !isDeadBinderFailure(failure)) return first
+        invalidate()
+        if (ensure()) {
+            val rebound = methodGetter()
+            if (rebound != null) {
+                val retried = invokeOnce(rebound, clip, listener)
+                if (retried.error == null) {
+                    Log.i(TAG, "IClipboard binder reconnected after binder death")
+                    return retried
+                }
+                if (isDeadBinderFailure(retried.error)) invalidate(backoff = true)
+                return retried
+            }
+        }
+        invalidate(backoff = true)
+        return first
+    }
+
+    /** Repeated identical failures are logged once per healthy->failing transition. */
+    private fun noteFailure(message: String, flag: AtomicBoolean, t: Throwable) {
+        if (flag.compareAndSet(false, true)) Log.w(TAG, message, t)
+    }
+
+    private fun noteSuccess(message: String, flag: AtomicBoolean) {
+        if (flag.compareAndSet(true, false)) Log.i(TAG, "$message recovered")
     }
 
     /**
@@ -137,57 +242,75 @@ internal object ShellClipboardAccess {
 
     /** Registers the listener on `IClipboard`; false means the caller should keep polling. */
     fun registerPrimaryClipChangedListener(listener: IInterface): Boolean {
-        if (!ensure()) return false
-        val method = addListenerMethod ?: return false
-        return runCatching {
-            method.invoke(service, *buildArgs(method, null, listener))
-            Log.i(TAG, "primary-clip listener registered via ${method.name}")
-            true
-        }.onFailure { Log.w(TAG, "addPrimaryClipChangedListener failed", it) }
-            .getOrDefault(false)
+        val outcome = invokeWithDeadRetry({ addListenerMethod }, null, listener)
+        if (!outcome.invoked) return false
+        val error = outcome.error
+        if (error != null) {
+            noteFailure("addPrimaryClipChangedListener failed", listenerFailing, error)
+            return false
+        }
+        noteSuccess("addPrimaryClipChangedListener", listenerFailing)
+        Log.i(TAG, "primary-clip listener registered via ${addListenerMethod?.name}")
+        return true
     }
 
     fun unregisterPrimaryClipChangedListener(listener: IInterface) {
-        if (!ensure()) return
-        val method = removeListenerMethod ?: return
-        runCatching {
-            method.invoke(service, *buildArgs(method, null, listener))
-            Log.i(TAG, "primary-clip listener unregistered")
-        }.onFailure { Log.w(TAG, "removePrimaryClipChangedListener failed", it) }
+        val outcome = invokeWithDeadRetry({ removeListenerMethod }, null, listener)
+        if (!outcome.invoked) return
+        val error = outcome.error
+        if (error != null) {
+            noteFailure("removePrimaryClipChangedListener failed", listenerFailing, error)
+            return
+        }
+        noteSuccess("removePrimaryClipChangedListener", listenerFailing)
+        Log.i(TAG, "primary-clip listener unregistered")
     }
 
     /** Returns the current primary clip as text, or null when empty / not readable. */
     fun read(context: Context?): String? {
-        if (!ensure()) return readPublic(context)
-        val method = getMethod ?: return readPublic(context)
+        val outcome = invokeWithDeadRetry({ getMethod }, null, null)
+        if (!outcome.invoked) return readPublic(context)
+        val failure = outcome.error
+        if (failure != null) {
+            noteFailure("IClipboard getPrimaryClip failed, using public ClipboardManager", readFailing, failure)
+            return readPublic(context)
+        }
         return try {
-            val clip = method.invoke(service, *buildArgs(method, null, null)) as? ClipData
+            val clip = outcome.value as? ClipData
             // A null clip is a legitimate result (empty clipboard, locked device, no focus).
             // Do NOT fall back to the public ClipboardManager here: it would use the app's op
             // package name and throw "calling package does not match caller's uid". Fallback is
             // only for reflection/invocation failures.
-            if (clip == null) return null
-            if (clip.itemCount <= 0) return null
+            if (clip == null || clip.itemCount <= 0) {
+                noteSuccess("IClipboard getPrimaryClip", readFailing)
+                return null
+            }
             val item = clip.getItemAt(0)
             // Plain text needs no Context; only content:// URIs need coerceToText.
-            item.text?.toString() ?: context?.let { item.coerceToText(it).toString() }
+            val text = item.text?.toString() ?: context?.let { item.coerceToText(it).toString() }
+            noteSuccess("IClipboard getPrimaryClip", readFailing)
+            text
         } catch (t: Throwable) {
-            Log.w(TAG, "IClipboard getPrimaryClip failed, using public ClipboardManager", t)
+            noteFailure("IClipboard getPrimaryClip failed, using public ClipboardManager", readFailing, t)
             readPublic(context)
         }
     }
 
     /** Writes plain text, returning true on success. */
     fun write(context: Context?, text: String): Boolean {
-        if (!ensure()) return writePublic(context, text)
-        val method = setMethod ?: return writePublic(context, text)
-        return try {
-            method.invoke(service, *buildArgs(method, ClipData.newPlainText(null, text), null))
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "IClipboard setPrimaryClip failed, using public ClipboardManager", t)
-            writePublic(context, text)
+        val outcome = invokeWithDeadRetry(
+            { setMethod },
+            ClipData.newPlainText(null, text),
+            null,
+        )
+        if (!outcome.invoked) return writePublic(context, text)
+        val error = outcome.error
+        if (error != null) {
+            noteFailure("IClipboard setPrimaryClip failed, using public ClipboardManager", writeFailing, error)
+            return writePublic(context, text)
         }
+        noteSuccess("IClipboard setPrimaryClip", writeFailing)
+        return true
     }
 
     /**

@@ -8,22 +8,30 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import org.kde.kdeconnect.helpers.ThreadHelper
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * App-side Shizuku bridge. Keeps a UserService running as shell and exposes plain read / write /
  * observe methods to the clipboard plugin.
  *
  * Also owns the "auto relaunch" behaviour: every time Shizuku's binder comes back (Shizuku
- * restarted, system killed it, device rebooted) the UserService is re-bound and the local
- * clipboard listener restarted, so clipboard sync recovers without the user opening the app.
+ * restarted, system killed it, device rebooted) the UserService is re-bound and the shell
+ * watchdog is kicked with shell identity, so clipboard sync recovers without the user opening
+ * the app.
  */
 object ShizukuClipboardBridge {
 
     private const val TAG = "KdeConnectPlus/Shizuku"
     private const val REQUEST_CODE = 0x4b44 // "KD"
+    private const val BIND_TIMEOUT_MS = 3000L
+    private const val BIND_COOLDOWN_MS = 5000L
+    private const val WATCHER_REFRESH_MS = 30_000L
 
     interface Listener {
         /** Called on a binder thread with text copied while we were able to watch the clipboard. */
@@ -37,44 +45,54 @@ object ShizukuClipboardBridge {
     @Volatile private var appContext: Context? = null
     @Volatile private var registered = false
     @Volatile private var bindInFlight = false
+    @Volatile private var bindLatch: CountDownLatch? = null
+    @Volatile private var bindCooldownUntil = 0L
 
     private val watcher = object : IClipboardWatcher.Stub() {
         override fun onClipboardChanged(text: String) {
             Log.d(TAG, "clipboard watcher callback received (chars=${text.length})")
             for (listener in listeners) {
                 runCatching { listener.onShellClipboardChanged(text) }
+                    .onFailure { Log.w(TAG, "clipboard listener failed", it) }
             }
+        }
+    }
+
+    /** Registering the same Stub twice is a no-op on the service side (LinkedHashSet). */
+    private val watcherRefresh = object : Runnable {
+        override fun run() {
+            service?.let { svc ->
+                runCatching { svc.registerWatcher(watcher) }
+                    .onFailure { Log.w(TAG, "periodic watcher re-register failed", it) }
+            }
+            mainHandler.postDelayed(this, WATCHER_REFRESH_MS)
         }
     }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         Log.i(TAG, "Shizuku binder received, (re)binding user service")
-        // kdeconnect+ auto relaunch. The old code called BackgroundService.Start(context) here,
-        // but that runs in the app process and is blocked by the background-FGS restriction.
-        // Instead bind first, then ask the shell-side watchdog to relaunch with uid 2000.
+        // Binding creates the shell UserService, which starts the detached watchdog.
         ensureBound()
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         Log.w(TAG, "Shizuku binder died, dropping clipboard service")
-        dropService()
+        onBinderDied()
     }
 
     /**
-     * kdeconnect+ : ask the shell-side watchdog (uid 2000) to relaunch BackgroundService. A
-     * detached `nohup` watchdog process was started when the UserService was first created and
-     * keeps checking periodically even if the app is force-stopped/frozen; this just forces an
-     * immediate check, e.g. on boot or on Shizuku restart.
+     * Ask the shell-side watchdog (uid 2000) to relaunch BackgroundService. A detached `nohup`
+     * watchdog process keeps checking periodically even if the app is force-stopped/frozen; this
+     * just forces an immediate check on boot or Shizuku restart.
      */
     fun requestWatchdogRelaunch() {
         val svc = service
         if (svc != null) {
+            // requestRelaunch() already applies every ROM bypass on the shell side.
             runCatching { svc.requestRelaunch() }
-                .onFailure { Log.w(TAG, "watchdog requestRelaunch failed, falling back", it) }
-            runCatching { svc.refreshBypasses() }
-                .onFailure { Log.w(TAG, "watchdog refreshBypasses failed", it) }
+                .onFailure { Log.w(TAG, "watchdog requestRelaunch failed", it) }
         } else {
-            // Not bound yet: ensureBound() will bind, and the watchdog starts on service create.
+            // Not bound yet: binding creates the UserService and starts the watchdog.
             ensureBound()
         }
     }
@@ -83,6 +101,7 @@ object ShizukuClipboardBridge {
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
             if (requestCode == REQUEST_CODE) {
                 if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    bindCooldownUntil = 0L
                     ensureBound()
                 } else {
                     Log.w(TAG, "Shizuku permission denied")
@@ -92,32 +111,56 @@ object ShizukuClipboardBridge {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            bindInFlight = false
             val svc = IClipboardService.Stub.asInterface(binder)
             if (svc == null) {
                 Log.e(TAG, "connected but binder is null")
+                bindInFlight = false
+                bindLatch?.countDown()
+                bindCooldownUntil = SystemClock.elapsedRealtime() + BIND_COOLDOWN_MS
                 return
             }
+            // Publish the service before waking awaitService() waiters.
             service = svc
+            bindInFlight = false
+            bindCooldownUntil = 0L
+            bindLatch?.countDown()
             Log.i(TAG, "clipboard user service connected")
-            // On (re)bind, force an immediate watchdog check so a killed BackgroundService is
-            // relaunched with shell identity as soon as the daemon is available.
-            runCatching { svc.requestRelaunch() }
-                .onFailure { Log.w(TAG, "initial watchdog relaunch failed", it) }
+            // Watch first: every clipboard change before registerWatcher() was lost forever.
             runCatching { svc.registerWatcher(watcher) }
                 .onFailure { Log.e(TAG, "registerWatcher failed", it) }
-            // Push the current clip once so a freshly started app syncs the latest value.
-            runCatching { svc.getPrimaryClipText() }.getOrNull()?.let { text ->
-                for (listener in listeners) {
-                    runCatching { listener.onShellClipboardChanged(text) }
+            mainHandler.removeCallbacks(watcherRefresh)
+            mainHandler.postDelayed(watcherRefresh, WATCHER_REFRESH_MS)
+            runCatching {
+                binder?.linkToDeath({ onBinderDied() }, 0)
+            }.onFailure { Log.w(TAG, "cannot link binder death recipient", it) }
+            // Heavy shell work and the initial clip push must not run on the main thread.
+            ThreadHelper.runOnNewThread {
+                runCatching { svc.requestRelaunch() }
+                    .onFailure { Log.w(TAG, "initial watchdog relaunch failed", it) }
+                runCatching { svc.getPrimaryClipText() }.getOrNull()?.let { text ->
+                    mainHandler.post {
+                        for (listener in listeners) {
+                            runCatching { listener.onShellClipboardChanged(text) }
+                                .onFailure { Log.w(TAG, "initial clip listener failed", it) }
+                        }
+                    }
                 }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             Log.w(TAG, "clipboard user service disconnected")
-            service = null
-            bindInFlight = false
+            onBinderDied()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            Log.w(TAG, "clipboard user service binding died")
+            onBinderDied()
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            Log.w(TAG, "clipboard user service returned a null binder")
+            onBinderDied()
         }
     }
 
@@ -165,10 +208,38 @@ object ShizukuClipboardBridge {
         }
     }
 
-    fun readText(): String? = runCatching { service?.getPrimaryClipText() }.getOrNull()
+    fun readText(): String? = runCatching { awaitService()?.getPrimaryClipText() }.getOrNull()
 
     fun writeText(text: String): Boolean =
-        runCatching { service?.setPrimaryClipText(text) }.getOrNull() ?: false
+        runCatching { awaitService()?.setPrimaryClipText(text) }.getOrNull() ?: false
+
+    /**
+     * Returns the service, waiting briefly for an in-flight bind. Never blocks the main thread:
+     * the plugin writes the clipboard from UI callbacks, so there we only trigger the bind.
+     */
+    private fun awaitService(): IClipboardService? {
+        service?.let { return it }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ensureBound()
+            return service
+        }
+        if (SystemClock.elapsedRealtime() < bindCooldownUntil) return null
+        ensureBound()
+        val latch = bindLatch
+        if (latch != null && latch.count > 0L && service == null) {
+            runCatching {
+                if (!latch.await(BIND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    bindInFlight = false
+                    bindCooldownUntil = SystemClock.elapsedRealtime() + BIND_COOLDOWN_MS
+                    mainHandler.postDelayed({ ensureBound() }, BIND_COOLDOWN_MS + 100L)
+                }
+            }.onFailure {
+                bindInFlight = false
+                bindCooldownUntil = SystemClock.elapsedRealtime() + BIND_COOLDOWN_MS
+            }
+        }
+        return service
+    }
 
     @Synchronized
     fun ensureBound() {
@@ -177,34 +248,45 @@ object ShizukuClipboardBridge {
         if (!hasPermission()) return
         if (service != null) return
         if (bindInFlight) return
+        if (SystemClock.elapsedRealtime() < bindCooldownUntil) return
         // bindUserService needs Shizuku API 10 (Shizuku 12.x+).
         if (runCatching { Shizuku.getVersion() }.getOrDefault(0) < 10) {
             Log.w(TAG, "Shizuku too old for UserService, needs API 10")
             return
         }
         bindInFlight = true
+        bindLatch = CountDownLatch(1)
         val args = Shizuku.UserServiceArgs(
             ComponentName(context.packageName, ShizukuClipboardService::class.java.name)
         )
             .daemon(true)
             .processNameSuffix("clipboard")
             .debuggable(false)
-            // Bump when the AIDL or the service implementation changes.
-            .version(2)
+            // Bump when the AIDL or the service implementation changes (oneway watcher,
+            // binder-death watcher pruning, dead-binder clipboard reconnect).
+            .version(4)
         runCatching {
             Shizuku.bindUserService(args, connection)
             Log.i(TAG, "bindUserService requested")
         }.onFailure {
             bindInFlight = false
+            bindLatch?.countDown()
+            bindCooldownUntil = SystemClock.elapsedRealtime() + BIND_COOLDOWN_MS
             Log.e(TAG, "bindUserService failed", it)
         }
     }
 
-    @Synchronized
-    private fun dropService() {
-        runCatching { service?.unregisterWatcher(watcher) }
+    private fun onBinderDied() {
         service = null
         bindInFlight = false
+        bindLatch?.countDown()
+        bindCooldownUntil = SystemClock.elapsedRealtime() + BIND_COOLDOWN_MS
+        mainHandler.removeCallbacks(watcherRefresh)
+        // The UserService process can die without Shizuku restarting its binder; rebind ourselves.
+        // Must wait out BIND_COOLDOWN_MS, otherwise ensureBound() is a no-op and never retried.
+        mainHandler.postDelayed({ ensureBound() }, BIND_COOLDOWN_MS + 100L)
     }
-}
 
+    @Synchronized
+    private fun dropService() = onBinderDied()
+}

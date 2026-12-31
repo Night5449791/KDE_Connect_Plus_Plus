@@ -3,5 +3,7 @@ package org.kde.kdeconnect.plus;
 
 /** Callback for shell-side clipboard changes. */
 interface IClipboardWatcher {
-    void onClipboardChanged(String text);
+    // oneway: a frozen app must never block the shell-side watcher thread, and a
+    // listener exception in the app must not be reported as a dead watcher.
+    oneway void onClipboardChanged(String text);
 }
