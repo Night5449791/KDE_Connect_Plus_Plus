@@ -17,13 +17,19 @@ class ShellWatchdogTest {
         assertTrue(script.contains("[ \"\$c\" = \"\$PKG\" ]"))
         assertFalse(script.contains("alive=\$(pidof -s \$PKG)"))
         assertTrue(script.contains("if ! main_alive"))
+        // The whole script is wrapped in single quotes by launchCommand(), so an embedded single
+        // quote would terminate it early and corrupt commands such as `tr "\0" "\n"`.
+        assertTrue(script.contains("tr \"\\0\" \"\\n\" < /proc/\$p/cmdline"))
+        assertFalse(script.contains("'"))
     }
 
     @Test
-    fun watchdogConfirmsWithFullServiceComponentAndFgsType() {
+    fun watchdogConfirmsWithFullServiceComponent() {
         val script = ShellWatchdog.buildDetachedScript()
 
-        assertTrue(script.contains("am start-foreground-service --user 0 --type connectedDevice -n \$SVC"))
+        // Android 15 am rejects `--type`; manifest + startForeground() carry the FGS type.
+        assertTrue(script.contains("am start-foreground-service --user 0 -n \$SVC"))
+        assertFalse(script.contains("--type connectedDevice"))
         assertTrue(script.contains("grep -q \"\$SVC\""))
         assertFalse(script.contains("grep -q org.kde.kdeconnect.BackgroundService"))
     }
@@ -32,6 +38,6 @@ class ShellWatchdogTest {
     fun watchdogCommandStartsDetachedProcess() {
         val command = ShellWatchdog.launchCommand()
         assertTrue(command.startsWith("nohup sh -c '"))
-        assertTrue(command.endsWith("kc-watchdog-loop' >/dev/null 2>&1 &"))
+        assertTrue(command.endsWith("kc-watchdog-loop-v2' >/dev/null 2>&1 &"))
     }
 }

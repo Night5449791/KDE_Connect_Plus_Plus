@@ -24,7 +24,10 @@ import org.kde.kdeconnect_tp.BuildConfig
 internal object ShellWatchdog {
 
     private const val TAG = "KdeConnectPlus/Watchdog"
-    private const val MARKER = "kc-watchdog-loop"
+    // Versioned so an app update does not mistake a still-running old watchdog for the current
+    // loop. Bump whenever the detached script changes.
+    private const val MARKER = "kc-watchdog-loop-v2"
+    private const val LEGACY_MARKER = "kc-watchdog-loop"
     private const val PID_FILE = "/data/local/tmp/kc_watchdog.pid"
 
     private val packageName: String = BuildConfig.APPLICATION_ID
@@ -60,6 +63,17 @@ internal object ShellWatchdog {
         if (alive == "yes") {
             Log.i(TAG, "watchdog already running (pid file present)")
             return
+        }
+        // An app update can leave the previous script running (it loaded the old marker when
+        // started). Only kill the PID recorded in the PID file and only after confirming it still
+        // carries the legacy watchdog marker, so PID reuse cannot hit an unrelated process.
+        val stale = exec(
+            "test -f $PID_FILE && kill -0 \$(cat $PID_FILE) 2>/dev/null " +
+                "&& grep -aq '$LEGACY_MARKER' /proc/\$(cat $PID_FILE)/cmdline >/dev/null 2>&1 && echo yes"
+        )
+        if (stale == "yes") {
+            exec("kill -9 \$(cat $PID_FILE) 2>/dev/null")
+            Log.i(TAG, "stopped stale watchdog")
         }
         val result = exec(launchCommand())
         Log.i(TAG, "started detached watchdog: result=$result")
@@ -105,13 +119,16 @@ internal object ShellWatchdog {
         append("cmd appops set \$PKG AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1; ")
         append("am set-standby-bucket \$PKG active >/dev/null 2>&1; ")
         append("dumpsys deviceidle whitelist +\$PKG >/dev/null 2>&1; ")
-        append("am start-foreground-service --user 0 --type connectedDevice -n \$SVC >/dev/null 2>&1; ")
+        // Android 15 `am start-foreground-service` rejects `--type`; the service type comes from
+        // the manifest (`android:foregroundServiceType="connectedDevice"`) and startForeground().
+        append("am start-foreground-service --user 0 -n \$SVC >/dev/null 2>&1; ")
         append("}; ")
         // comm 截断后 :clipboard / :files 与主进程同名，按 cmdline[0] 精确识别主进程。
         append("main_alive() { ")
         append("for p in \$(pidof \${PKG:0:15} 2>/dev/null); do ")
         append("[ -r /proc/\$p/cmdline ] || continue; ")
-        append("c=\$(tr '\\0' '\\n' < /proc/\$p/cmdline 2>/dev/null | head -n 1); ")
+        // Double quotes on purpose: launchCommand wraps this whole script in single quotes.
+        append("c=\$(tr \"\\0\" \"\\n\" < /proc/\$p/cmdline 2>/dev/null | head -n 1); ")
         append("[ \"\$c\" = \"\$PKG\" ] && return 0; ")
         append("done; ")
         append("return 1; ")
@@ -151,7 +168,7 @@ internal object ShellWatchdog {
     private fun relaunchCommand(): String =
         "cmd package unstop --user 0 $packageName >/dev/null 2>&1; " +
             bypassCommands() +
-            "am start-foreground-service --user 0 --type connectedDevice -n $serviceComponent >/dev/null 2>&1; echo ok"
+            "am start-foreground-service --user 0 -n $serviceComponent >/dev/null 2>&1; echo rc=\$?"
 
     private fun exec(command: String): String? = runCatching {
         val process = ProcessBuilder("/system/bin/sh", "-c", command)

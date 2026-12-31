@@ -94,27 +94,28 @@ class ShizukuClipboardService : IClipboardService.Stub() {
 
     override fun registerWatcher(watcher: IClipboardWatcher) {
         val binder = runCatching { watcher.asBinder() }.getOrNull()
-        var added = false
+        if (binder == null) {
+            Log.w(TAG, "clipboard watcher has null binder; not registering")
+            return
+        }
+        val recipient = IBinder.DeathRecipient { onWatcherBinderDied(watcher) }
+        if (runCatching { binder.linkToDeath(recipient, 0) }.isFailure) {
+            // Binder already dead: never keep a watcher that cannot receive anything.
+            Log.w(TAG, "clipboard watcher binder already dead; not registering")
+            return
+        }
         val count = synchronized(watchers) {
-            if (watchers.add(watcher)) {
-                added = true
-                val recipient = IBinder.DeathRecipient { onWatcherBinderDied(watcher) }
-                val linked = binder != null &&
-                    runCatching { binder.linkToDeath(recipient, 0) }.isSuccess
-                if (linked) {
-                    deathRecipients[watcher] = recipient
-                } else {
-                    // Binder already dead: never keep a watcher that cannot receive anything.
-                    watchers.remove(watcher)
-                    Log.w(TAG, "clipboard watcher binder already dead; not registering")
-                }
-            }
+            // Binder creates a fresh proxy object for every AIDL call, so the same app-side
+            // watcher does not compare equal in the set. The bridge owns the single watcher slot
+            // and re-registers periodically as a safety net, so the newest registration replaces
+            // the previous proxy (and unlinks its death recipient) instead of piling up copies
+            // that would receive duplicate callbacks.
+            clearWatchersLocked()
+            watchers.add(watcher)
+            deathRecipients[watcher] = recipient
             watchers.size
         }
-        if (count == 0) return
-        if (added) {
-            Log.i(TAG, "clipboard watcher registered (count=$count)")
-        }
+        Log.i(TAG, "clipboard watcher registered (count=$count)")
         startWatching()
     }
 
@@ -134,6 +135,15 @@ class ShizukuClipboardService : IClipboardService.Stub() {
         deathRecipients.remove(watcher)?.let { recipient ->
             runCatching { watcher.asBinder().unlinkToDeath(recipient, 0) }
         }
+    }
+
+    /** Drops every watcher and its binder-death link. Caller must hold the [watchers] lock. */
+    private fun clearWatchersLocked() {
+        for ((watcher, recipient) in deathRecipients) {
+            runCatching { watcher.asBinder().unlinkToDeath(recipient, 0) }
+        }
+        deathRecipients.clear()
+        watchers.clear()
     }
 
     /** Fires on a binder thread when the app process dies; stop polling for stale watchers. */

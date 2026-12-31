@@ -58,7 +58,7 @@ object ShizukuClipboardBridge {
         }
     }
 
-    /** Registering the same Stub twice is a no-op on the service side (LinkedHashSet). */
+    /** Periodic safety net: the service replaces its previous proxy, so re-registering is idempotent. */
     private val watcherRefresh = object : Runnable {
         override fun run() {
             service?.let { svc ->
@@ -263,8 +263,8 @@ object ShizukuClipboardBridge {
             .processNameSuffix("clipboard")
             .debuggable(false)
             // Bump when the AIDL or the service implementation changes (oneway watcher,
-            // binder-death watcher pruning, dead-binder clipboard reconnect).
-            .version(4)
+            // binder-death watcher pruning, dead-binder clipboard reconnect, watcher dedupe).
+            .version(5)
         runCatching {
             Shizuku.bindUserService(args, connection)
             Log.i(TAG, "bindUserService requested")
