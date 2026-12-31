@@ -11,6 +11,8 @@ local.properties
 *.iml
 *.keystore
 !debug.keystore
+*.p12
+*.pfx
 .directory
 GPUCache/
 /release/

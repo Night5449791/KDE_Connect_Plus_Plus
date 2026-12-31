@@ -75,7 +75,23 @@ jobs:
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
+      - name: Decode unified Android signing keystore
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/nebelnight.p12"
+            chmod 600 "$RUNNER_TEMP/nebelnight.p12"
+            test -s "$RUNNER_TEMP/nebelnight.p12"
+          fi
+
       - name: Assemble debug
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/nebelnight.p12
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK
@@ -84,3 +100,7 @@ jobs:
           name: kdeconnect-plus-debug
           path: build/outputs/apk/debug/*.apk
           if-no-files-found: warn
+
+      - name: Remove decoded signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nebelnight.p12"
