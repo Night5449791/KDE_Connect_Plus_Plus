@@ -64,8 +64,9 @@
   force-stop 后主进程已死但 daemon 还在，`pidof` 命中导致 `revive` 与 `dumpsys` 兜底一起被短路。
   现改为 `pidof` 只做候选筛选，再逐个读 `/proc/<pid>/cmdline` 精确匹配主进程包名；
   `dumpsys` 兜底只在确认主进程消失时执行，且不再降频（恢复 60s 复活延迟）。
-  PID 文件存活检查增加 marker 校验防 PID 复用；`am start-foreground-service` 补
-  `--type connectedDevice`。
+  PID 文件存活检查增加 marker 校验防 PID 复用；`am start-foreground-service` 当时补了
+  `--type connectedDevice`，后于 2026-12-31 真机确认 Android 15 的 `am` 不接受 `--type`，已移除
+  （类型由 Manifest + `startForeground()` 提供）。
 - **剪贴板异步**：
   - `IClipboardWatcher.onClipboardChanged` 改 `oneway`，避免被冻结的 app 阻塞 shell 看门线程；
     UserService `.version(2)` → `4` 让 daemon 重新加载 dex。
@@ -82,6 +83,35 @@
   **未做真机验证**；上述根因基于静态分析，vivo OriginOS 上 `/proc/<pid>/cmdline` 可读性、
   `oneway` 行为、UserService 被单独杀掉后的重绑频率仍需 logcat/真机确认。
 
+## 真机修复与验证（2026-12-31，vivo V2445A / Android 15）
+
+- **watcher 累积**：每 30s 重注册时 binder 侧每次生成新的代理对象，服务端 `LinkedHashSet` 无法按身份去重，
+  旧版 15 分钟内 `count` 累积到 21 并重复回调。`ShizukuClipboardService.registerWatcher` 改为先清理旧
+  watcher（并解绑其 death recipient）再登记新代理；UserService `.version(4)` → `5` 使 daemon 重新加载 dex。
+- **自动复活失败**：Android 15 的 `am start-foreground-service` 不接受 `--type connectedDevice`
+  （`IllegalArgumentException: Unknown option: --type`），此前错误被 `>/dev/null 2>&1` 掩盖；移除 `--type`，
+  类型由 Manifest 的 `android:foregroundServiceType="connectedDevice"` 与 `startForeground(..., FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)` 提供。
+- **watchdog 脚本修复**：`\0`/`\n` 的 `tr` 参数改用双引号（整段脚本被单引号包裹，单引号会截断命令）；
+  marker 版本化为 `kc-watchdog-loop-v2`，启动前清理 PID 文件中仍存活且带旧 marker 的旧看门狗进程；
+  `relaunchCommand` 返回 `rc=$?` 便于诊断。
+- **CI**：commit `e7ed1ce2`，run [52963454314](https://github.com/Night5449791/KDE_Connect_Plus_Plus/actions/runs/52963454314)
+  成功（`testDebugUnitTest` + `assembleDebug` + 上传 APK）；前一 commit `91c8d154`，run
+  [52959896667](https://github.com/Night5449791/KDE_Connect_Plus_Plus/actions/runs/52959896667) 成功。
+  CI 产物带统一 NebelNight 签名（CN=NebelNight，SHA-256 `C0:B5:18:64:90:5B:7F:EF:7D:52:EA:04:8C:99:58:76:D3:83:7C:1C:AF:46:04:CD:A0:4B:78:32:CE:DA:CA:74`）；
+  真机测试用仓库上游 `debug.keystore` 重签后经 `kdeconnect-cli --share` + InstallerX Revived 覆盖安装，数据保留。
+- **真机验证（20:29–20:31）**：
+  - watcher 稳定性：30s 周期重注册后日志保持 `clipboard watcher registered (count=1)`，不再累积。
+  - 自动复活：`am force-stop`（20:30:17，旧主进程 PID 27094）后 watchdog PID 20524 存活，约 6s 内主进程
+    以 PID 2578 复活（由 `com.android.shell` 拉起），`BackgroundService` `isForeground=true types=0x00000010`。
+  - 剪贴板双向：桌面 `wl-copy` → 手机剪贴板（写方 `com.android.shell`）；`kdeconnect-cli --share-text` →
+    桌面 `wl-paste`；Settings 搜索框复制（写方 `com.android.settings`）→ 桌面收到，`ClipSvc` 日志出现
+    `direct backend detected clipboard change` 与 `clipboard change from system event`。
+  - daemon 重启：杀 `:clipboard` PID 18447 后新 daemon 19392 自动创建并重连，watchdog 保持 PID 20524
+    不重复启动（日志 `watchdog already running (pid file present)`）。
+  - 旧看门狗清理：安装新版后新 daemon 启动日志 `stopped stale watchdog`，PID 文件更新为 20524。
+- 已知限制：该设备上 KDE Connect 主进程日志不在 `logcat` 中可见（`ClipSvc` daemon 日志可见），主进程路径
+  以 Shizuku daemon/系统日志、手机剪贴板内容和桌面剪贴板结果验证。
+
 ## 待办
 
 - [x] 创建 GitHub 仓库并推送：`Night5449791/KDE_Connect_Plus_Plus`（`master` 已同步）
@@ -96,6 +126,7 @@
   30 秒后仍在运行。注意：Shizuku UserService 内做定时检测不可行——force-stop 时 Shizuku 取消
   UserService 的 binder 工作，检测恰好停止（死锁），故改用独立进程。依赖：UserService 需被
   首次创建（用户至少打开过一次 App 并授予 Shizuku 权限）；设备重启后 adb 版 Shizuku 需手动重新激活。
+  （2026-12-31 修复 Android 15 `--type` 参数与 `tr` 引号问题后重新验证通过，见上节。）
 - [ ] root/Sui 模式在该设备上无法使用 `cmd clipboard` shell 接口；需实现并验证替代后端
 - [ ] Shizuku 文件代理需真机验证：在 SFTP 插件设置里切到「Shizuku (shell proxy)」，授权后桌面浏览手机文件；测试 `stat`/读写/目录列举/权限位转换，确认不需要「所有文件访问权限」。CI 编译已通过（run 44761202652），但未在设备上运行
 
